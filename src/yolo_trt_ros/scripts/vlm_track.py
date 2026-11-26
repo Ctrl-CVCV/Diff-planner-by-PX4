@@ -2,7 +2,8 @@
 
 The image sent to the VLM is the outer rectangular frame when all four sides are
 visible. With only three sides it is the whole picture, because there is no
-ROI. Afterward the
+ROI. A broken or clipped side is recovered from the long straight edges that
+remain, so a gap or a diagonal strip does not erase the frame. Afterward the
 published box differs: a sign uses the rectangle tangent to its triangle's
 three corners, and a portrait keeps the outermost frame. The VLM is not called
 again, and the question still comes only from /yolo/enable.
@@ -37,6 +38,10 @@ def follow_target(image, shape, previous=None):
     if chosen is not None or previous is None:
         return chosen
     if shape == 'square':
+        # Long straight sides still locate the frame after the contour breaks.
+        lined = _line_square_near(image, previous)
+        if lined is not None:
+            return lined
         return _square_with_missing_edge(image, previous)
     return _triangle_with_missing_edge(image, previous)
 
@@ -86,7 +91,7 @@ def recognition_crop(image, shape):
         raise ValueError('shape must be triangle or square')
     if found:
         return _crop_found(image, found)
-    return _full_frame_if_three_sides(image, shape)
+    return _crop_or_full_from_lines(image, shape)
 
 
 def _crop_found(image, found):
@@ -100,9 +105,13 @@ def _crop_found(image, found):
             'polygon': found.get('polygon'), 'full_frame': False}
 
 
-def _full_frame_if_three_sides(image, shape):
-    """No closed rectangle: send the whole picture when three sides remain."""
-    partial = _partial_square(image)
+def _crop_or_full_from_lines(image, shape):
+    """Use long straight sides when the contour is not a closed rectangle.
+
+    Four supported sides are cropped. Three sides send the whole picture and
+    keep the reconstructed rectangle for the first track.
+    """
+    partial = _line_square(image)
     if partial is None:
         return None
     height, width = image.shape[:2]
@@ -115,6 +124,9 @@ def _full_frame_if_three_sides(image, shape):
         track = list(triangle['bbox'])
     else:
         track = list(partial['bbox'])
+    if partial['sides'] >= 4:
+        return _crop_found(image, {'bbox': list(partial['bbox']), 'polygon': None,
+                                   'track_bbox': track})
     return {'image': image.copy(), 'bbox': [0, 0, int(width), int(height)],
             'track_bbox': track, 'polygon': None, 'full_frame': True}
 
@@ -195,30 +207,215 @@ def _edge_image(image):
     return cv2.dilate(cv2.Canny(gray, 40, 120), np.ones((3, 3), np.uint8))
 
 
-def _partial_square(image):
-    """Largest roughly square outline that still has at least three sides."""
-    if image.ndim != 3 or image.shape[2] != 3:
+def _line_square_near(image, previous):
+    """Accept a line frame only when it is still the same target."""
+    found = _line_square(image)
+    if found is None:
+        return None
+    px, py, pw, ph = [float(value) for value in previous]
+    x, y, box_w, box_h = [float(value) for value in found['bbox']]
+    if pw < 16 or ph < 16:
+        return None
+    if abs(box_w - pw) / pw > 0.4 or abs(box_h - ph) / ph > 0.4:
+        return None
+    if math.hypot(x + box_w / 2.0 - (px + pw / 2.0),
+                   y + box_h / 2.0 - (py + ph / 2.0)) > _center_limit(pw, ph):
+        return None
+    return {'bbox': list(found['bbox']), 'polygon': None}
+
+
+def _line_square(image):
+    """Largest square frame whose sides are long straight edges.
+
+    A closed contour is not required. Three sides still produce a rectangle:
+    the missing side is the free end of the sides that were found. Diagonals
+    are ignored, so a strip across the picture does not become a side.
+    """
+    if image is None or image.ndim != 3 or image.shape[2] != 3:
         return None
     height, width = image.shape[:2]
-    edges = _edge_image(image)
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    horizontal, vertical = _axis_line_clusters(image)
     frame_area = float(width * height)
     best = None
-    best_area = 0
-    for contour in contours:
-        x, y, box_w, box_h = cv2.boundingRect(contour)
-        if box_w < 48 or box_h < 48 or not 0.75 <= box_w / float(box_h) <= 1.35:
-            continue
-        if not 0.01 * frame_area <= box_w * box_h <= 0.92 * frame_area:
-            continue
-        completed = _square_with_missing_edge(image, (x, y, box_w, box_h), edges)
-        if completed is None:
-            continue
-        area = completed['bbox'][2] * completed['bbox'][3]
-        if area > best_area:
-            best = completed
-            best_area = area
+    for first, second in _separated_pairs(horizontal):
+        best = _larger_line_box(
+            best, _rectangle_from_parallel(first, second, vertical, width, height, 'h'),
+            frame_area)
+    for first, second in _separated_pairs(vertical):
+        best = _larger_line_box(
+            best, _rectangle_from_parallel(first, second, horizontal, width, height, 'v'),
+            frame_area)
     return best
+
+
+def _larger_line_box(best, candidate, frame_area):
+    if candidate is None:
+        return best
+    area = candidate['area']
+    if not 0.01 * frame_area <= area <= 0.92 * frame_area:
+        return best
+    if best is None or area > best['area']:
+        return candidate
+    return best
+
+
+def _separated_pairs(lines):
+    ordered = sorted(lines, key=lambda line: line['pos'])
+    pairs = []
+    for index, first in enumerate(ordered):
+        for second in ordered[index + 1:]:
+            if second['pos'] - first['pos'] >= 48:
+                pairs.append((first, second))
+    return pairs
+
+
+def _rectangle_from_parallel(first, second, crossing, width, height, orientation):
+    """Build a square from two parallel sides plus the crossing sides at their ends."""
+    gap = second['pos'] - first['pos']
+    overlap = min(first['end'], second['end']) - max(first['start'], second['start'])
+    if overlap < max(80.0, 0.40 * gap):
+        return None
+    near_start = min(first['start'], second['start'])
+    near_end = max(first['end'], second['end'])
+    margin = max(36.0, 0.14 * gap)
+    start_line = _supporting_line(crossing, near_start, first['pos'], second['pos'], margin)
+    end_line = _supporting_line(crossing, near_end, first['pos'], second['pos'], margin)
+    if start_line is not None:
+        near_start = _outer_position(start_line, -1)
+    if end_line is not None:
+        near_end = _outer_position(end_line, 1)
+    along_start = _outer_position(first, -1)
+    along_end = _outer_position(second, 1)
+    span = near_end - near_start
+    if span < 48 or not 0.75 <= span / gap <= 1.35:
+        return None
+    start_ok = _side_supported(start_line, along_start, along_end)
+    end_ok = _side_supported(end_line, along_start, along_end)
+    first_ok = _side_supported(first, near_start, near_end)
+    second_ok = _side_supported(second, near_start, near_end)
+    sides = sum((start_ok, end_ok, first_ok, second_ok))
+    if sides < 3:
+        return None
+    if orientation == 'h':
+        x0, y0, x1, y1 = near_start, along_start, near_end, along_end
+    else:
+        x0, y0, x1, y1 = along_start, near_start, along_end, near_end
+    box = _clamp_box(x0, y0, x1, y1, width, height)
+    if box is None:
+        return None
+    return {'bbox': box, 'polygon': None, 'sides': sides,
+            'area': float(box[2] * box[3])}
+
+
+def _clamp_box(x0, y0, x1, y1, width, height, pad=4):
+    left = max(0, int(round(x0)) - pad)
+    top = max(0, int(round(y0)) - pad)
+    right = min(width, int(round(x1)) + pad)
+    bottom = min(height, int(round(y1)) + pad)
+    if right - left < 16 or bottom - top < 16:
+        return None
+    return [left, top, right - left, bottom - top]
+
+
+def _supporting_line(lines, target, span_start, span_end, margin):
+    """Crossing line nearest the free end, and long enough to be a side."""
+    best = None
+    best_distance = None
+    for line in lines:
+        distance = abs(line['pos'] - target)
+        if distance > margin:
+            continue
+        if _coverage(line['intervals'], span_start, span_end) < 0.35:
+            continue
+        if best is None or distance < best_distance:
+            best = line
+            best_distance = distance
+    return best
+
+
+def _side_supported(line, start, end):
+    """A side counts when its middle, not only a corner, is a straight stroke."""
+    if line is None or end - start < 16:
+        return False
+    if _coverage(line['intervals'], start, end) < 0.45:
+        return False
+    middle_start = start + 0.2 * (end - start)
+    middle_end = start + 0.8 * (end - start)
+    return _coverage(line['intervals'], middle_start, middle_end) >= 0.35
+
+
+def _outer_position(line, direction):
+    """Outer edge of a thick stroke. direction -1 keeps the lesser coordinate."""
+    percentile = 15 if direction < 0 else 85
+    return float(np.percentile(line['positions'], percentile))
+
+
+def _axis_line_clusters(image):
+    """Horizontal and vertical line clusters. Slanted edges are left out."""
+    short_side = min(image.shape[:2])
+    minimum = max(48, int(0.08 * short_side))
+    edges = cv2.Canny(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), 40, 120)
+    segments = cv2.HoughLinesP(
+        edges, 1, np.pi / 180, threshold=50, minLineLength=minimum, maxLineGap=36)
+    horizontal = []
+    vertical = []
+    if segments is not None:
+        for x1, y1, x2, y2 in np.asarray(segments).reshape(-1, 4):
+            dx = abs(float(x2) - float(x1))
+            dy = abs(float(y2) - float(y1))
+            if dx >= 3.0 * max(dy, 1.0) and dx >= minimum:
+                horizontal.append(((float(y1) + float(y2)) / 2.0,
+                                   float(min(x1, x2)), float(max(x1, x2))))
+            elif dy >= 3.0 * max(dx, 1.0) and dy >= minimum:
+                vertical.append(((float(x1) + float(x2)) / 2.0,
+                                 float(min(y1, y2)), float(max(y1, y2))))
+    return _cluster_lines(horizontal), _cluster_lines(vertical)
+
+
+def _cluster_lines(segments, tolerance=36.0):
+    ordered = sorted(segments, key=lambda segment: segment[0])
+    groups = []
+    for segment in ordered:
+        if not groups or abs(segment[0] - float(np.median([item[0] for item in groups[-1]]))) > tolerance:
+            groups.append([segment])
+        else:
+            groups[-1].append(segment)
+    lines = []
+    for group in groups:
+        positions = [segment[0] for segment in group]
+        intervals = _merge_intervals([(segment[1], segment[2]) for segment in group])
+        start = intervals[0][0]
+        end = intervals[-1][1]
+        if end - start < 48:
+            continue
+        lines.append({
+            'pos': float(np.median(positions)),
+            'positions': positions,
+            'intervals': intervals,
+            'start': start,
+            'end': end,
+        })
+    return lines
+
+
+def _merge_intervals(intervals, gap=12.0):
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1] + gap:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _coverage(intervals, start, end):
+    length = end - start
+    if length <= 1:
+        return 0.0
+    covered = 0.0
+    for interval_start, interval_end in intervals:
+        covered += max(0.0, min(interval_end, end) - max(interval_start, start))
+    return covered / float(length)
 
 
 def _square_with_missing_edge(image, previous, edges=None):

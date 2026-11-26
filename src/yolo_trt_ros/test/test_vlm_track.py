@@ -135,6 +135,25 @@ class FollowTargetTests(unittest.TestCase):
         self.assertLess(_center_shift(first['bbox'], followed['bbox']), 0.3 * size)
         self.assertGreater(followed['bbox'][0], 200)
 
+    def test_gapped_frame_and_a_diagonal_still_locate_the_square(self):
+        origin, size = (80, 40), 300
+        image = _blue_square(origin, size)
+        color = tuple(int(value) for value in image[0, 0])
+        # The top stroke is broken, the left stroke is gone, and a diagonal
+        # crosses the picture. The remaining straight sides still form the frame.
+        cv2.rectangle(image, (170, 28), (250, 70), color, -1)
+        cv2.line(image, (110, 90), (340, 280), (20, 20, 20), 10)
+        _erase_square_side(image, origin, size, 'left')
+        self.assertIsNone(follow_target(image, 'square'))
+        cropped = recognition_crop(image, 'square')
+        self.assertIsNotNone(cropped)
+        self.assertTrue(cropped['full_frame'])
+        self.assertGreater(cropped['track_bbox'][2], 180)
+        self.assertGreater(cropped['track_bbox'][3], 180)
+        followed = follow_target(image, 'square', cropped['track_bbox'])
+        self.assertIsNotNone(followed)
+        self.assertLess(_center_shift(cropped['track_bbox'], followed['bbox']), 0.3 * size)
+
     def test_triangle_track_survives_one_missing_edge(self):
         whole = _yellow_triangle()
         first = follow_target(whole, 'triangle')
