@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Automatic takeoff; planner through B to C; direct PX4Ctrl to D and E; planner to F and G;
-direct PX4Ctrl to H and I (pass-through); planner back to J; hover, descend close to the ground, then land.
+direct PX4Ctrl to H and I; planner back to J; hover, descend close to the ground, then land.
 
 Planner legs: A->B, B->C, E->F, F->G, I->J. Direct PX4Ctrl legs: C->D, D->E, G->H, H->I.
-B, C, D, E, F, G and H dwell mission/arrival_dwell (3 s) after arrival; I is a
-pass-through waypoint (switch to the next leg within mission/pass_radius, no dwell);
+B, C, D, E, F, G, H and I dwell mission/arrival_dwell (3 s) after arrival;
 J dwells mission/hover_seconds before landing.
-
-I is a pass-through waypoint: the next goal is sent as soon as the vehicle enters
-mission/pass_radius around it, without a dwell, while the script keeps tracking the
-previous direct reference instead of freezing at the waypoint.
 
 物资投放（四路 PWM_MAIN 舵机，服务 /servo1../servo4）：
 1 号消防物资用 /servo3/push；2 号用 /servo4/push；3/4 号先 /servo1/push + /servo2/push
@@ -194,8 +189,8 @@ def mission_legs():
         # G 是 Planner 与直控的切换点：到点后同样稳定悬停，再开始直控。
         dict(target='G', mode='planner'),
         dict(target='H', mode='direct'),
-        # I 也是经过点：进入 pass_radius 就发 J 目标；等待期间继续跟踪 H→I 的直控参考。
-        dict(target='I', mode='direct', pass_through=True),
+        # I 直控到点并稳定悬停后再发 J，近距离 H→I 不使用经过点半径。
+        dict(target='I', mode='direct'),
         dict(target='J', mode='planner'),
     )
 
@@ -1340,7 +1335,7 @@ class Mission:
         self.config, self.safety = resolved, safety
         self.origin = tuple(position)
         self.ros.loginfo('起飞原点 world=%s；实际 world 目标：hover=%s, B=%s(悬停), C=%s, D=%s, E=%s, F=%s, '
-                         'G=%s(切换点), H=%s, I=%s(经过点), J=%s(终点)；轴方向与 yaw 仍按 world',
+                         'G=%s(切换点), H=%s, I=%s(直控到点悬停), J=%s(终点)；轴方向与 yaw 仍按 world',
                          self.origin, hover['xyz'], resolved['points']['B']['xyz'], resolved['points']['C']['xyz'],
                          resolved['points']['D']['xyz'], resolved['points']['E']['xyz'], resolved['points']['F']['xyz'],
                          resolved['points']['G']['xyz'], resolved['points']['H']['xyz'],
@@ -1596,7 +1591,7 @@ class Mission:
     def run(self):
         position, _, yaw = self.takeoff()
         self.active = True
-        # I 是经过点：进入 pass_radius 就发下一段，不悬停。B 现在会悬停 arrival_dwell 秒。
+        # B～I 到点后稳定悬停 arrival_dwell 秒；J 按 hover_seconds 悬停后降落。
         legs = mission_legs()
         if legs[-1].get('pass_through'):
             raise FlightError('最后一个航点不能设置为经过点', True)
@@ -1982,13 +1977,14 @@ def main(argv=None):
     print('程控原地起飞 %.2fm → 起飞悬停点稳定 %.1fs → Planner 到 B 并悬停 %.1fs → Planner 到 C 并悬停 %.1fs'
           ' → 纯 PX4Ctrl 到 D 并悬停 %.1fs → 纯 PX4Ctrl 到 E 并悬停 %.1fs'
           ' → Planner 到 F 并悬停 %.1fs → Planner 到 G 并悬停 %.1fs'
-          ' → 纯 PX4Ctrl 到 H 并悬停 %.1fs → 纯 PX4Ctrl 到 I（经过点，不悬停）'
+          ' → 纯 PX4Ctrl 到 H 并悬停 %.1fs → 纯 PX4Ctrl 到 I 并悬停 %.1fs'
           ' → Planner 到 J（终点）并悬停 %.1fs → 降到离地 %.2fm → 降落。' %
           (config['takeoff']['height'], config['takeoff']['hover_seconds'],
            config['mission']['arrival_dwell'], config['mission']['arrival_dwell'],
            config['mission']['arrival_dwell'], config['mission']['arrival_dwell'],
            config['mission']['arrival_dwell'], config['mission']['arrival_dwell'],
-           config['mission']['arrival_dwell'], config['mission']['hover_seconds'],
+           config['mission']['arrival_dwell'], config['mission']['arrival_dwell'],
+           config['mission']['hover_seconds'],
            config.get('landing', {}).get('approach_height', 0.0)))
     def describe_steps(steps):
         items = []

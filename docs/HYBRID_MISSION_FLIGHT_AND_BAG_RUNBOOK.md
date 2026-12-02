@@ -1,4 +1,4 @@
-# 混合任务全流程：启动 EKF → 录 bag → 程控起飞 → B/C → 直控 D → Planner E/F → 直控 G → 经过 H → Planner I → 落点收敛判据后降落与回放
+# 混合任务全流程：启动 EKF → 录 bag → 程控起飞 → Planner B/C → 直控 D/E → Planner F/G → 直控 H/I → Planner J → 降落与回放
 
 更新：2026-10-28。适用本机 ROS 1 Noetic、`~/gcs_ws` 和当前 `hybrid_mission.py`。
 
@@ -6,12 +6,12 @@
 
 **这是操作文档，不代表已经执行或验证过实机飞行。** 先完成地面检查；若仍存在起飞振荡、LIO/EKF 跳变或地图错位，不进入执行步骤。飞手必须全程能够立即用 RC 接管。
 
-本流程是：**A 地面原点 → 自动解锁、原地起飞 → 稳定悬停 3 秒 → Planner 到 B → 悬停 3 秒 → Planner 到 C → 悬停 3 秒（投放默认启用时最长等 10 秒检测）→ 纯 PX4Ctrl 到 D → 悬停 3 秒 → Planner 到 E → 悬停 3 秒 → Planner 到 F → 悬停 3 秒 → 纯 PX4Ctrl 到 G → 悬停 3 秒 → 纯 PX4Ctrl 经过 H（不悬停）→ Planner 回 I（A 正上方，航向 180°）→ 悬停 3 秒并等落点参考收敛到 3 cm 以内 → 请求降落并确认锁桨**。不需要飞手先起飞，也不需要再运行旧起飞脚本。
+本流程是：**A 地面原点 → 自动解锁、原地起飞 → 稳定悬停 3 秒 → Planner 到 B/C → 纯 PX4Ctrl 到 D/E → Planner 到 F/G → 纯 PX4Ctrl 到 H/I → Planner 回 J → 等落点参考收敛后请求降落并确认锁桨**。B～I 每点到点后连续稳定悬停 3 秒；J 按 `mission.hover_seconds` 悬停。投放点还执行配置中的识别、跟踪和投放流程。不需要飞手先起飞，也不需要再运行旧起飞脚本。
 
 - B 自 2026-10-31 起**不再是经过点**：到点（含 Planner 终点零速保持）后连续稳定悬停 `mission.arrival_dwell`（3 秒），再从静止状态发 C 目标；B→C 是 139° 折返，带速度进弯会被优化器超速连拒。
-- F 是 Planner→直控的**切换点**：Planner 到点后同样连续稳定悬停 3 秒，再开始直控飞 G。
-- G 由普通 PX4Ctrl 直控，到点连续稳定悬停 3 秒；H 是**经过点**（进入 `pass_radius` 即发 I，不悬停），之后重新交给 Planner 飞 I。
-- I 是**终点**：相对 A 的 `[0,0,0.8]`（回到 A 正上方、保持飞行高度，**不要填 z=0 的地面点**），航向 180°、与起飞时相反；连续稳定 3 秒后自动降落。
+- G 是 Planner→直控的**切换点**：Planner 到点后连续稳定悬停 3 秒，再开始直控飞 H。
+- G→H、H→I 均为纯 PX4Ctrl 直控；H、I 分别到点稳定悬停 3 秒。I 不再是经过点，H/I 间距小于 `pass_radius` 不再触发经过点距离预检；直控路径仍须人工确认无障碍。
+- J 是**终点**：回到 A 上方的飞行高度（**不要填 z=0 的地面点**），航向以本轮 YAML 为准；连续稳定悬停并满足落点收敛条件后降落。
 - B/C/D/E/F/G/H/I/J 的 `measured` 标记以本轮 YAML 为准；任何 `measured: false` 的点都会让 `--execute` 被拒绝，必须实地测量后填入坐标并改成 `measured: true`。
 
 ## 1. 终端分工和绝对不能混用的内容
@@ -92,7 +92,8 @@ nano "$FLIGHT_DIR/mission.yaml"
 | F | 待实测（占位，`measured: false`） | 待定 | Planner 到点，悬停 3 秒后切直控 |
 | G | 待实测（占位，`measured: false`） | 待定 | PX4Ctrl 直控到点，悬停 3 秒 |
 | H | 待实测（占位，`measured: false`） | 待定 | PX4Ctrl 直控到点，悬停 3 秒 |
-| I | `[0.0, 0.0, 0.8]`，回到 A 正上方 | 180 | Planner 到点，悬停 3 秒后等落点参考收敛（`landing.target_tolerance` 0.03 m / `target_speed` 0.05 m/s）再降落 |
+| I | 以本轮实测 YAML 为准 | 180 | PX4Ctrl 直控到点，连续稳定悬停 3 秒后才发 J；不使用 `pass_radius` |
+| J | 回到 A 上方的飞行高度，以本轮 YAML 为准 | 180 | Planner 到点，悬停后等落点参考收敛再降落 |
 
 - `coordinate_mode: takeoff_relative`：输入最终 `MISSION` 后，脚本再次检查并锁定地面 EKF 位置，作为 A。
 - 仅做坐标平移：`目标 world 坐标 = A 的实际 world 坐标 + 配置中的相对坐标`；不重置 EKF/TF。
@@ -100,9 +101,9 @@ nano "$FLIGHT_DIR/mission.yaml"
 - 地面应静止，当前航向须满足 A 的 yaw 要求。不要为了通过检查直接填入不理解的角度。
 - `takeoff.height` 默认 0.8 米，须与 PX4Ctrl 的 `auto_takeoff_land/takeoff_height` 一致。实际悬停 world z 是地面 EKF z 加 0.8，不一定恰好是 0.8。
 - 核对 B/C/D/E/F/G/H/I/J、实际可飞区域、速度和到点容差。**J 下方必须能降落；起飞竖直通道和 C→D、D→E、G→H、H→I 不经过 Planner 避障。**
-- `mission.pass_radius` 是 B 的切换半径：太小会为了“碰到 B”而减速甚至停住，太大会提前切 C、实际轨迹更圆滑地切角。它必须小于起飞悬停点到 B 的距离，否则脚本预检直接报错（B 会被立即跳过）。
+- 当前航段没有经过点；保留的 `mission.pass_radius` 不用于 B/I 切段，无需通过缩小此参数来适应 H/I 的近距离。
 - 任何尚未实测的航点都要保留 `measured: false`；脚本预览会打印警告，`--execute` 会被拒绝。这是防止用占位坐标实飞的硬保护，不要为了跑通而删掉。
-- `mission.arrival_dwell`（3 s）用于 B、C、D、E、F、G、H 的到点悬停（只有 I 是经过点，不计时）；`mission.hover_seconds` 用于 J（最后一点）的悬停；`landing.target_tolerance`（0.03 m）/ `target_speed`（0.05 m/s）是发 LAND 前的落点判据，`target_timeout`（8 s）是收不紧时的兜底；`landing.approach_height` / `approach_speed` / `approach_tolerance` / `approach_timeout` 是**默认关闭**的可选贴地进近，填 0 即不做进近（判据与原因见说明第 10 节）。`landing.on_ground_height`（0.20 m）是落地收尾判据：PX4 迟迟不报 `ON_GROUND` 时，PX4Ctrl 会在自身落地判据成立 5 s 后交还飞手，脚本据实测离地高度收尾并提示杀桨（判据与原因见说明第 10 节）。
+- `mission.arrival_dwell`（3 s）用于 B～I 的到点悬停，I 同样计时；`mission.hover_seconds` 用于 J 的最终悬停。发 LAND 前仍检查 `landing.target_tolerance` / `target_speed`，超时由 `target_timeout` 控制；可选贴地进近默认关闭，`landing.approach_height=0` 时不执行。落地收尾仍按 `landing.on_ground_height` 等原有判据执行（见说明第 10 节）。
 - I 的 z 必须填飞行高度（例如 0.8），不要填 `0`：`[0,0,0]` 是地面点，Planner 会把飞机规划到地面高度。
 - Planner 虚拟上下边界是绝对 world z，不随 A 平移。不要把相对飞行高度直接当作虚拟边界。
 - 2026-10-27 已从任务脚本移除坐标包围盒及虚拟上下边界预检；旧 YAML 的 `min_xyz`、`max_xyz`、`virtual_wall_margin` 会被忽略。Planner 本身的地图范围、虚拟墙和避障逻辑未修改，不代表任意目标都可达。I 若填 `[0,0,0]` 是地面点；要回到 A 上方 0.8 米悬停后降落，应填 `[0,0,0.8]`。
@@ -422,7 +423,7 @@ TAKEOFF → TAKEOFF_HOVER → WAIT_PLANNER_B → PLANNER_B
         → DIRECT → DWELL（E）→ WAIT_PLANNER_F → PLANNER_F
         → WAIT_PLANNER_G → PLANNER_G
         → DIRECT → DWELL（H）
-        → DIRECT（I 经过点）→ WAIT_PLANNER_J → PLANNER_J
+        → DIRECT → DWELL（I）→ WAIT_PLANNER_J → PLANNER_J
         → HOLD → LANDING → DONE
 ```
 
@@ -437,8 +438,8 @@ TAKEOFF → TAKEOFF_HOVER → WAIT_PLANNER_B → PLANNER_B
 | WAIT_PLANNER_F / PLANNER_F | Planner 接管 E→F；要求新的轨迹 ID，旧轨迹不放行；F 到点稳定 3 秒 |
 | WAIT_PLANNER_G / PLANNER_G | Planner 接管 F→G；到点后连续稳定 3 秒，再切直控飞 H |
 | DIRECT（G→H）/ DWELL（H） | 直控到 H，连续稳定 3 秒后开始直控 I |
-| DIRECT（H→I） | 直控到 I；I 是**经过点**，距离 ≤ `pass_radius` 就立刻发 J 目标，不悬停 |
-| WAIT_PLANNER_J / PLANNER_J | 等 J 的新轨迹。等待期间继续跟踪 H→I 的直控参考（不停车）；旧轨迹不放行 |
+| DIRECT（H→I）/ DWELL（I） | 纯 PX4Ctrl 直控到 I，位置/航向/低速达标并连续稳定悬停 3 秒后才发 J；不使用 `pass_radius` |
+| WAIT_PLANNER_J / PLANNER_J | 保持 I 点附近的稳定位置与航向，等 J 的新轨迹；旧轨迹不放行 |
 | HOLD / DESCEND | J 到点连续稳定 3 秒（`hover_seconds`），再等落点参考收敛：实测误差 ≤ `landing/target_tolerance`(0.03 m) 且速度 ≤ `target_speed`(0.05 m/s)，最多等 `target_timeout`(8 s)；仅当 `landing/approach_height>0`（默认 0，不启用）时中间多一段位置控制下降 |
 | LANDING | 判据满足（或进近到位）后请求一次 LAND，并打印当时的实测误差；交给 PX4Ctrl 完成最后一段并锁桨 |
 | DONE | 同时确认落地和 FCU 已锁桨，不是只发出 LAND 就算完成 |
@@ -695,7 +696,7 @@ PY
 - [ ] 已落地未解锁，飞手接管流程已确认；无起飞振荡/定位发散等未解决问题。
 - [ ] 只有一套 EKF、PX4Ctrl 和混合专用 Planner；没有旧目标/控制发布脚本。
 - [ ] 本轮 `mission.yaml` 已预览；A/world/yaw、B/C/D/E/F/G/H/I/J、实际可飞区域和 J 降落区已核实。
-- [ ] F/G/H 已实测并改为 `measured: true`（或明确知道本轮不飞）；`pass_radius` 小于起飞悬停点到 B 的距离。
+- [ ] 本轮所有航点已实测；H、I 独立核对位置、航向和直控通道，I 按普通航点到点稳定悬停后才发 J。
 - [ ] RAW/膨胀地图持续更新，坐标对齐；起飞通道、Planner 段（A→B、B→C、E→F、F→G、I→J）与直控段（C→D、D→E、G→H、H→I）均人工确认。
 - [ ] 录包已实际开始且地图监视正常，磁盘/负载合格；不是仅打印了命令。
 - [ ] 危险品投放：`/servo/push` 服务可用（`px4_servo` 已启动、`ready: true`），YOLO 检测话题 `/yolo/detections` 已有数据，投放点 C/D、`height`、`wait_timeout` 已确认；本轮不投放则用 `--no-hazard-drop`。

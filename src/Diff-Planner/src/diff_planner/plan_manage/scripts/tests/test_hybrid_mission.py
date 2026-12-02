@@ -456,15 +456,23 @@ class RuntimeRules(unittest.TestCase):
                              for call in self.runner.ros.get_param.call_args_list))
         self.runner.publishers['land'].publish.assert_not_called()
 
-    def test_pass_radius_must_be_positive_and_smaller_than_hover_to_b(self):
+    def test_pass_radius_must_be_positive(self):
         self.prepare_preflight()
         self.runner.health.return_value = ((10, -3, 0.034), (0, 0, 0), 0)
-        self.runner.settings['pass_radius'] = 0.6   # 夹具中起飞悬停点到 B 只有 0.5m
-        with self.assertRaisesRegex(mission.FlightError, 'pass_radius'):
-            self.runner.preflight()
         self.runner.settings['pass_radius'] = 0.0
         with self.assertRaisesRegex(mission.FlightError, 'pass_radius'):
             self.runner.preflight()
+
+    def test_short_h_to_i_direct_leg_does_not_require_pass_radius_clearance(self):
+        self.prepare_preflight()
+        self.runner.source_config['points']['I']['xyz'] = [0.0, 1.55, 0.8]
+        self.runner.settings['pass_radius'] = 0.6
+        self.runner.preflight()
+        leg = next(leg for leg in mission.mission_legs() if leg['target'] == 'I')
+        self.assertEqual(leg['mode'], 'direct')
+        self.assertFalse(leg.get('pass_through', False))
+        self.runner.publishers['goal'].publish.assert_not_called()
+        self.runner.publishers['command'].publish.assert_not_called()
 
     def test_preflight_rejects_stale_lio_stamp(self):
         """2026-11-20 事故后改为硬门禁：LIO 时间戳落后超过阈值就拒绝起飞。"""
@@ -948,18 +956,22 @@ class RuntimeRules(unittest.TestCase):
         direct_outputs = [entry[2] for entry in trace if entry[1] == 'DIRECT']
         self.assertLessEqual(max(abs(command.yaw_dot) for command in direct_outputs),
                              math.radians(self.config['direct']['max_yaw_rate_deg']) + 1e-8)
-        # C→D、D→E、G→H 直接到点悬停；只有 H→I 的 I 是经过点，不进入 DWELL。
+        # C→D、D→E、G→H、H→I 都直控到点悬停，再切换下一段。
         visited = {mission.vector(entry[2].position) for entry in trace if entry[1] == 'DWELL'}
-        self.assertEqual(visited, {tuple(runner.config['points'][label]['xyz']) for label in ('D', 'E', 'H')})
+        self.assertEqual(visited, {tuple(runner.config['points'][label]['xyz']) for label in ('D', 'E', 'H', 'I')})
         d_outputs = [entry[2] for entry in trace if entry[1] == 'DWELL']
         self.assertLessEqual(abs(mission.wrap(d_outputs[0].yaw + math.pi / 2)), tolerance,
                              'D 的直控段结束时应保持模拟配置的 -90°')
-        # I 是经过点：进入 pass_radius 就发 J 目标，且切换那一刻还没飞到 I。
+        # I 到点稳定悬停 arrival_dwell 秒后才发 J，切换时已到达 I。
         i_start = next(entry[0] for entry in trace if entry[1] == 'WAIT_PLANNER_J')
         i_position = next(entry[2] for entry in trace if entry[1] == 'WAIT_PLANNER_J')
         i_xyz = tuple(runner.config['points']['I']['xyz'])
         self.assertLessEqual(math.dist(mission.vector(i_position.position), i_xyz),
-                             self.config['mission']['pass_radius'] + 1e-6)
+                             self.config['safety']['position_tolerance'])
+        i_dwell = [entry[0] for entry in trace if entry[1] == 'DWELL'
+                   and mission.vector(entry[2].position) == i_xyz]
+        self.assertTrue(i_dwell)
+        self.assertGreaterEqual(i_start - i_dwell[0], self.config['mission']['arrival_dwell'])
         self.assertNotIn('DWELL', [entry[1] for entry in trace if entry[0] >= i_start])
         for label in ('F', 'G', 'J'):
             outputs = [entry[2] for entry in trace if entry[1] == 'PLANNER_' + label]

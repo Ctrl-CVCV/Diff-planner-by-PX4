@@ -1,4 +1,4 @@
-# 比赛分段任务：程控起飞 → Planner 经 B 到 C → 直控 D → Planner E/F → 直控 G/H → Planner I → 悬停后降落
+# 比赛分段任务：程控起飞 → Planner B/C → 直控 D/E → Planner F/G → 直控 H/I → Planner J → 悬停后降落
 
 更新：2026-10-31。适用当前 ROS 1 / PX4Ctrl / Diff-Planner 接线。
 
@@ -12,17 +12,16 @@ A 地面原点 → 自动起飞 → A 上方悬停 3 s
 → DIRECT → DWELL（E 稳定 3 s）
 → WAIT_PLANNER_F → PLANNER_F → F 稳定 3 s
 → WAIT_PLANNER_G → PLANNER_G → G 稳定 3 s（之后切直控）
-→ DIRECT → DWELL（H 稳定 3 s）→ DIRECT（I 经过点：距 I ≤ pass_radius 立即发 J，不悬停）
-→ WAIT_PLANNER_J（继续跟踪 H→I 直控参考，不停车）→ PLANNER_J → HOLD（J 稳定 3 s）
+→ DIRECT → DWELL（H 稳定 3 s）→ DIRECT → DWELL（I 稳定 3 s）
+→ WAIT_PLANNER_J（保持 I 点位置与航向）→ PLANNER_J → HOLD（J 稳定 3 s）
 → 落点参考收敛检查（默认不下降；approach_height>0 时先 DESCEND）→ LANDING → DONE
 ```
 
-- 航段表由模块级 `mission_legs()` 唯一定义（`run()` 与预检共用）：`B/planner`、`C/planner`、`D/direct`、`E/direct`、`F/planner`、`G/planner`、`H/direct`、`I/direct 经过点`、`J/planner`。Planner 与直控可以多次来回切换，每次切回 Planner 都要求更新的 `trajectory_id` 和更新的 `header.stamp`。
-- I 是经过点：不做 3 秒到点计时，实测距离进入 `mission/pass_radius` 就发 J。
-  等待期间继续跟踪 H→I 的直控参考轨迹（到终点后自然变成定点保持）——避免在经过点急停。B 自 2026-10-31 起改为到点悬停 `arrival_dwell` 再切 C（B→C 是 139° 折返，从静止规划避免优化器超速被拒）。
-- I 的经过点判定在直控段内完成：H→I 的直控轨迹还没走完就可能切到 `WAIT_PLANNER_J`，此时 I 的 `yaw_deg` 仍在生效，H(90°)→I(180°) 的 180° 转向会走大半，随后由 `PLANNER_J` 的偏航步进把航向拉回 J 的 180°（限速 25°/s）。若不希望在 I 附近转向，把 I 的 `yaw_deg` 改成与 H 相同即可。
+- 航段表由模块级 `mission_legs()` 唯一定义（`run()` 与预检共用）：`B/planner`、`C/planner`、`D/direct`、`E/direct`、`F/planner`、`G/planner`、`H/direct`、`I/direct`、`J/planner`。Planner 与直控可以多次来回切换，每次切回 Planner 都要求更新的 `trajectory_id` 和更新的 `header.stamp`。
+- H→I 是纯 PX4Ctrl 平滑位置直控，不给 Planner 发 I 点目标，也不使用 `mission/pass_radius` 提前切段。H/I 距离小于该半径不会再触发“经过点会被立即跳过”的预检错误；这不等于直控路径已经确认无障碍。
+- I 按普通航点处理：直控参考完成，实测位置、航向和低速同时达标，再连续稳定悬停 `mission/arrival_dwell`（默认 3 秒）后才发 J。等待 J 的新轨迹时保持 I 点附近的稳定位置和已完成的航向，不再边飞边切 Planner。
 - G 是 Planner→直控切换点：到点条件（位置/航向/低速 + Planner 终点零速保持）满足后，再连续稳定 `mission/arrival_dwell` 才切换直控。
-- B、C、D、E、F、G、H 各自到点连续稳定悬停 `mission/arrival_dwell`（当前 3.0 s）；J 是终点，到点悬停 `mission/hover_seconds` 后先按 `landing/target_tolerance`(0.03 m) / `target_speed`(0.05 m/s) 等落点参考收敛再请求降落（默认不再下降，`landing/approach_height>0` 时才先进近，见第 10 节）。
+- B、C、D、E、F、G、H、I 各自到点连续稳定悬停 `mission/arrival_dwell`（当前 3.0 s）；J 是终点，到点悬停 `mission/hover_seconds` 后先按 `landing/target_tolerance`(0.03 m) / `target_speed`(0.05 m/s) 等落点参考收敛再请求降落（默认不再下降，`landing/approach_height>0` 时才先进近，见第 10 节）。
 - J 的相对坐标是 `[0,0,0.8]`（A 正上方、飞行高度），航向与起飞相反（180°）。不要写 `[0,0,0]`，那是地面点。
 - 未实测的航点在 YAML 里写 `measured: false`：预览会警告，`--execute` 会被直接拒绝。
 - 操作步骤、检查单和 bag 回放方法见 [混合任务飞行与回放运行手册](HYBRID_MISSION_FLIGHT_AND_BAG_RUNBOOK.md)。
@@ -36,7 +35,7 @@ A 地面原点 → 自动起飞 → A 上方悬停 3 s
 - 任务脚本：`~/gcs_ws/src/Diff-Planner/src/diff_planner/plan_manage/scripts/hybrid_mission.py`
 - 独立调参：`~/gcs_ws/src/Diff-Planner/src/diff_planner/plan_manage/config/hybrid_mission.yaml`
 - 隔离 Planner 启动文件：`roslaunch diff_planner run_exp_hybrid_mission.launch`
-- 默认任务：地面 A=(0,0,0) 未解锁 → PX4Ctrl 自动切 OFFBOARD、解锁并原地垂直起飞 → A 上方相对高度 0.8 m 连续稳定悬停 3 秒 → Planner 到 B，连续稳定悬停 3 秒（2026-10-31 起 B 不再是经过点）→ Planner 到 C，连续稳定悬停 3 秒 → 关闭 Planner 指令通路 → 位置直控到 D，连续稳定悬停 3 秒 → 重新放行 Planner 到 E，连续稳定悬停 3 秒 → Planner 到 F，连续稳定悬停 3 秒 → 位置直控到 G，连续稳定悬停 3 秒 → 位置直控到 H（H 为**经过点**：进入 `pass_radius` 即发 I，不悬停）→ 重新放行 Planner 回 I（A 正上方、航向 180°），连续稳定悬停 3 秒 → 等落点参考收敛到 `landing/target_tolerance`（默认 0.03 m）以内 → 请求 PX4Ctrl 降落 → 等待落地并锁桨（`landing/approach_height` 默认 0，不做低空进近）。
+- 默认任务：地面 A=(0,0,0) 未解锁 → PX4Ctrl 自动切 OFFBOARD、解锁并原地垂直起飞 → A 上方相对高度 0.8 m 稳定悬停 → Planner 到 B/C → 纯 PX4Ctrl 到 D/E → Planner 到 F/G → 纯 PX4Ctrl 到 H/I → Planner 回 J → 等落点参考收敛后请求降落并确认锁桨。B～I 每点连续稳定悬停 `arrival_dwell`（默认 3 秒），J 按 `hover_seconds` 悬停；`landing/approach_height` 默认 0，不做低空进近。
 
 **本版从地面自动起飞，不需要飞手手动起飞。**脚本向 `/px4ctrl/takeoff_land` 只发送一次 TAKEOFF，由现有 PX4Ctrl 完成模式切换、解锁和起飞，不直接调用 MAVROS 解锁服务。
 飞手仍需检查场地和遥控器、确认执行并随时准备接管；起飞条件不满足时脚本拒绝执行，不能靠关闭 RC 检查强行运行。
@@ -71,7 +70,7 @@ B 自 2026-10-31 起不再是经过点：和 C、D、E、F、G、H 一样，到�
 
 同样的规则适用于多次切换：E→F、F→G、I→J 都要重新发 `/goal` 并等待更新的 `trajectory_id`；C→D、D→E、G→H、H→I 是直控段，不读取 Planner 数据。G 在 Planner 段到达条件满足后，和其他航点一样按 `mission/arrival_dwell` 连续稳定悬停，再由脚本切到直控。
 
-I 与 B 一样是经过点，但它在直控段内判定：H→I 的直控参考轨迹执行到实测距离进入 `mission/pass_radius` 时立即发送 J 点 `/goal`，并进入 `WAIT_PLANNER_J`；等待期间继续跟踪 H→I 的直控参考（不读 Planner 数据，也不停车），直到 J 的新轨迹到达才切换。因此 I 不再有“到点 + 3 秒悬停”的停留。
+I 是普通直控航点：H→I 直控参考执行完成，实测到点、航向和低速达标并连续稳定悬停 `mission/arrival_dwell` 后，才发送 J 点 `/goal` 并进入 `WAIT_PLANNER_J`。等待期间保持 I 点附近的稳定位置和航向，新轨迹通过门禁后才交给 Planner。H/I 的间距无需大于 `mission/pass_radius`；定位新鲜度、跟踪误差、指令健康和到点检查仍保留。
 
 I→J 重新回到 Planner 后，J 到点连续稳定 `mission/hover_seconds`，再等落点参考收敛到 `landing/target_tolerance` / `landing/target_speed` 以内才请求降落；`landing/approach_height>0` 时中间多一段 DESCEND 进近（见第 10 节）。`trajectory_id` 必须单调递增（已修复 `TrajContainer::setGlobalTraj()` 重置 `traj_id` 导致每次新目标都从 1 开始的问题）；若日志仍报“未收到新轨迹 ID”，先查 Planner 是否真的收到 `/goal` 并产生新轨迹，不要放宽检查。
 
@@ -122,7 +121,7 @@ takeoff:
 - 兼容旧参数：显式 `coordinate_mode: world`，或旧文件没有此字段时，仍按原先绝对 world 坐标执行，A 表示空中起飞悬停点而非地面原点；两种模式不要混写。
 - Planner 的 `/goal` 回调只读取位置，不保证执行消息中的四元数。任务脚本因此在转发 Planner 轨迹时单独限速控制到各航点的航向，并用实测航向确认到点。
 - C→D 使用五次时间插值，发送位置、速度、加速度、jerk、yaw 和 yaw_dot；不是向 D 瞬间跳变一个大位置阶跃。
-- C→D、D→E、G→H、H→I 不使用 Planner 做避障，必须人工确认整条直控通道安全；A→B、B→C、E→F、F→G、I→J 都要检查地图，最终降落区在 J 下方。B、C、D、E、F、G、H 各做 `arrival_dwell`（3 s）到点稳定确认，I 是经过点（进入 `pass_radius` 即走），J 的 3 秒最终悬停由 `hover_seconds` 控制，随后等落点参考收敛（`landing/target_*`）再交 PX4Ctrl 降落。
+- C→D、D→E、G→H、H→I 不使用 Planner 做避障，必须人工确认整条直控通道安全；A→B、B→C、E→F、F→G、I→J 都要检查地图，最终降落区在 J 下方。B～I 各做 `arrival_dwell`（3 s）到点稳定确认，不使用 `pass_radius` 提前切段；J 的最终悬停由 `hover_seconds` 控制，随后等落点参考收敛（`landing/target_*`）再交 PX4Ctrl 降落。
 - 自定义旧 YAML 必须补充 `points/D`、`points/E` 的 `xyz` 和 `yaw_deg`；E 必须在任务边界和地图虚拟上下边界内。E 未实测时保留 `measured: false`，脚本拒绝执行；不静默猜测目的地。
 
 主要调参项：
@@ -140,9 +139,9 @@ takeoff:
 | `direct/max_acceleration` | 0.30 m/s² | C→D 参考轨迹最大加速度 |
 | `direct/max_jerk` | 1.0 m/s³ | C→D 参考轨迹 jerk 上限 |
 | `direct/max_yaw_rate_deg` | 25 °/s | Planner 段航向限速、直控段最大航向速率 |
-| `mission/arrival_dwell` | 3 s | B、C、D、E、F、G、H 位置、航向、速度（Planner 段还要求终点零速保持）连续满足到点条件的时长；I 是经过点，不计时 |
+| `mission/arrival_dwell` | 3 s | B～I 位置、航向、速度（Planner 段还要求终点零速保持）连续满足到点条件的时长；I 同样计时 |
 | `mission/hover_seconds` | 3 s | I 点连续稳定悬停后开始进近降落的时长，不能小于 3 秒 |
-| `mission/pass_radius` | 0.30 m | I 作为经过点的切换半径；必须小于“H→I”的距离（预检仍会校验它对“起飞悬停点→B”的约束，但 B 已不是经过点、不再用它） |
+| `mission/pass_radius` | 0.30 m | 保留给经过点功能，须为正数；当前航段没有经过点，H→I 不使用此参数，也不要求间距大于该值 |
 | `landing/target_tolerance` | 0.03 m | **发 LAND 的落点判据**：悬停 `hover_seconds` 后，实测位置与 I 的距离必须跌到该值以内；比 `safety/position_tolerance`(0.10 m) 更紧，因为 PX4Ctrl 冻结的就是这一刻的实测位姿 |
 | `landing/target_speed` | 0.05 m/s | 同上判据的实测速度上限；比 `safety/arrival_speed`(0.20 m/s) 更紧 |
 | `landing/target_timeout` | 8 s | 判据收不紧时的兜底：超过 `hover_seconds + 该值` 仍未收敛就按当前位姿降落，并打印实测误差告警，不无限悬停 |
@@ -325,7 +324,7 @@ python3 ~/gcs_ws/src/Diff-Planner/src/diff_planner/plan_manage/scripts/hybrid_mi
 
 人工确认后输入 `MISSION`。确认后再次完整检查地面起飞条件，发送一次 TAKEOFF，再等待起飞和稳定悬停，不需要另运行旧的起飞脚本。
 只有观察到 AUTO_TAKEOFF(4)、随后 AUTO_HOVER(2)，确认 armed+OFFBOARD、PX4 报告 IN_AIR(2)，且 A 上方起飞悬停点的位置/航向/低速连续满足 3 秒，才发送一次 B 点目标。起飞全过程不向 `/setpoints_cmd` 发布位置指令，不提前给 Planner 目标；起飞请求和 B 点目标都不自动重发。
-日志阶段依次为 `TAKEOFF → TAKEOFF_HOVER → WAIT_PLANNER_B → PLANNER_B → WAIT_PLANNER_C → PLANNER_C → DIRECT → DWELL → DIRECT → DWELL → WAIT_PLANNER_F → PLANNER_F → WAIT_PLANNER_G → PLANNER_G → DIRECT → DWELL → DIRECT → WAIT_PLANNER_J → PLANNER_J → HOLD → LANDING → DONE`（`landing/approach_height>0` 时 HOLD 与 LANDING 之间多一个 `DESCEND`）。每个目标只发送一次，不自动重发；等待新轨迹超时且健康检查仍通过时走原有保护降落，不强行放行旧指令或清除急停。B 的 `PLANNER_B`、I 的 `DIRECT` 都可能非常短——经过点不要求悬停；Planner 航点的 3 秒悬停仍在 `PLANNER_x` 阶段内计时，不会单独出现 `DWELL`，`DWELL` 只用于直控到点后的悬停（当前 D、E、H）。
+日志阶段依次为 `TAKEOFF → TAKEOFF_HOVER → WAIT_PLANNER_B → PLANNER_B → WAIT_PLANNER_C → PLANNER_C → DIRECT → DWELL → DIRECT → DWELL → WAIT_PLANNER_F → PLANNER_F → WAIT_PLANNER_G → PLANNER_G → DIRECT → DWELL → DIRECT → DWELL → WAIT_PLANNER_J → PLANNER_J → HOLD → LANDING → DONE`（`landing/approach_height>0` 时 HOLD 与 LANDING 之间多一个 `DESCEND`）。每个目标只发送一次，不自动重发；等待新轨迹超时且健康检查仍通过时走原有保护降落，不强行放行旧指令或清除急停。Planner 航点的 3 秒悬停在 `PLANNER_x` 阶段内计时；`DWELL` 用于 D、E、H、I 直控到点后的稳定悬停。
 `DONE` 的正常路径必须同时看到 FCU 已锁桨、PX4 报告落地；单纯发送 LAND 不算完成。唯一的例外是 2026-10-31 新增的收尾路径：本机 PX4 落地后可能长期不报 `landed_state=ON_GROUND`，PX4Ctrl 自己在落地判据成立 5 s 后把控制交还飞手（`MANUAL_CTRL`），任务脚本此时若实测离地 ≤ `landing/on_ground_height`（0.20 m）就收尾并提示杀桨——它不会自己解锁、停桨或切模式，仍需飞手操作。
 
 ## 5. 故障保护及边界
